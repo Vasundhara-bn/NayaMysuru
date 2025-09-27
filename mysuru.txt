@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Live Transport Dashboard — Seat Availability, Crowd, Ambulance Alerts (Demo)</title>
+
+  <!-- Leaflet + plugins -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css"/>
+  <style>
+    :root{
+      --bg:#071026; --card:#0b1220; --accent:#06b6d4; --muted:#9fbfc4; --glass: rgba(255,255,255,0.03);
+      --win: #e6eef8; --danger:#ff3b3b;
+    }
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Arial;color:var(--win);background:linear-gradient(180deg,#041026,#071028)}
+    .app{display:grid;grid-template-columns:360px 1fr;gap:12px;padding:12px;height:100vh;box-sizing:border-box}
+    .panel{background:var(--glass);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px;box-shadow:0 6px 18px rgba(2,6,23,0.6)}
+    h1{margin:0;font-size:16px}
+    .muted{color:var(--muted);font-size:13px}
+    .row{display:flex;gap:8px;align-items:center}
+    input,select,button{padding:8px;border-radius:8px;border:none}
+    button{background:linear-gradient(90deg,var(--accent),#0b7285);color:#001;cursor:pointer}
+    button.ghost{background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--win)}
+    .map-wrap{border-radius:12px;overflow:hidden}
+    #map{height:100%;min-height:600px}
+    .stat{font-weight:700;color:var(--win)}
+    .small{font-size:13px}
+    .legend{display:flex;gap:8px;flex-wrap:wrap}
+    .dot{width:12px;height:12px;border-radius:6px}
+    .dot.bus{background:#ffb020} .dot.ambulance{background:#ff3b3b} .dot.crowd{background:#6ee7b7} .dot.police{background:#60a5fa} .dot.hospital{background:#f472b6}
+    .ai-box{background:rgba(255,255,255,0.02);padding:8px;border-radius:8px}
+    .notice{font-size:13px;color:#cfecee}
+    footer{font-size:12px;color:var(--muted);text-align:center;padding:6px}
+    @media (max-width:900px){ .app{grid-template-columns:1fr;grid-template-rows:auto 1fr} .panel{width:100%} #map{min-height:480px} }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- LEFT PANEL (controls + info) -->
+    <aside class="panel" aria-label="Controls panel">
+      <div>
+        <h1>Live Transport Dashboard</h1>
+        <div class="muted">Select transport & location, view live seats, ETA, crowd sensing, ambulance alerts.</div>
+      </div>
+
+      <!-- Connect -->
+      <div class="panel card-small" style="padding:8px;background:transparent;">
+        <div class="row" style="justify-content:space-between">
+          <div class="small">Vehicles WebSocket</div>
+          <div class="row">
+            <button id="connectBtn" class="small">Connect</button>
+            <button id="disconnectBtn" class="small ghost">Disconnect</button>
+          </div>
+        </div>
+        <input id="wsUrl" value="wss://example.com/ws/vehicles" style="width:100%;margin-top:8px;background:rgba(255,255,255,0.02);color:var(--win)"/>
+        <div class="muted small" style="margin-top:6px">Tip: replace with your secure wss:// endpoint. If not connected, local demo simulator runs automatically.</div>
+      </div>
+
+      <!-- User location & transport selection -->
+      <div class="panel card-small" style="padding:8px;background:transparent;">
+        <div class="small" style="font-weight:600">Pick your location</div>
+        <div style="display:flex;gap:8px;margin-top:6px">
+          <input id="locationSearch" placeholder="Search place / stop (Nominatim)" style="flex:1;background:rgba(255,255,255,0.02);color:var(--win)"/>
+          <button id="searchBtn" class="small ghost">Find</button>
+        </div>
+        <div style="height:8px"></div>
+        <div class="small" style="font-weight:600">Select public transport</div>
+        <select id="transportSelect" style="width:100%;margin-top:6px;background:rgba(255,255,255,0.02);color:var(--win)">
+          <option value="">-- choose a vehicle (or click on map) --</option>
+        </select>
+
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <button id="centerMe" class="small">Center on me</button>
+          <button id="followSelected" class="small ghost">Follow vehicle</button>
+        </div>
+      </div>
+
+      <!-- Stats: seat availability & ETA -->
+      <div class="panel card-small" style="padding:8px;background:transparent;">
+        <div style="font-weight:700">Selected vehicle</div>
+        <div style="margin-top:6px" id="selectedInfo">
+          <div>Vehicle: <span id="selId">—</span></div>
+          <div>Occupancy / Capacity: <span id="selOcc">—</span></div>
+          <div>Available seats: <span id="selAvail" class="stat">—</span></div>
+          <div>Speed (km/h): <span id="selSpeed">—</span></div>
+          <div style="height:6px"></div>
+          <div>ETA to selected point/area: <span id="selEta">—</span></div>
+        </div>
+        <div style="height:8px"></div>
+        <div class="muted small">To compute ETA: select a rectangle area (map tools) or click any point on the map and then click "Calculate ETA" on the vehicle popup or the AI assistant.</div>
+      </div>
+
+      <!-- Crowd selection -->
+      <div class="panel card-small" style="padding:8px;background:transparent;">
+        <div style="font-weight:700">Crowd sensing</div>
+        <div class="muted small" style="margin-top:6px">Draw a rectangle on the map to compute average people and total people inside the selected area.</div>
+        <div style="height:8px"></div>
+        <div>Average (per sample bin): <span id="crowdAvg">—</span></div>
+        <div>Total people (sum): <span id="crowdSum">—</span></div>
+      </div>
+
+      <!-- Ambulance / POIs -->
+      <div class="panel card-small" style="padding:8px;background:transparent;">
+        <div style="font-weight:700">Emergency & POIs</div>
+        <div class="small muted" style="margin-top:6px">Right-click on the map to dispatch an ambulance. The system will compute an OSRM route and mark ~1km-ahead alert circles. Traffic police & hospitals are shown as POIs.</div>
+        <div style="height:8px"></div>
+        <div class="legend small">
+          <div style="display:flex;gap:6px;align-items:center"><div class="dot bus"></div>Bus</div>
+          <div style="display:flex;gap:6px;align-items:center"><div class="dot ambulance"></div>Ambulance</div>
+          <div style="display:flex;gap:6px;align-items:center"><div class="dot crowd"></div>Crowd</div>
+          <div style="display:flex;gap:6px;align-items:center"><div class="dot police"></div>Police</div>
+          <div style="display:flex;gap:6px;align-items:center"><div class="dot hospital"></div>Hospital</div>
+        </div>
+      </div>
+
+      <!-- AI Assistant -->
+      <div class="panel card-small ai-box" style="padding:8px;background:transparent;">
+        <div style="font-weight:700">AI Assistant</div>
+        <div class="muted small" style="margin-top:6px">Ask for suggestions (e.g., "Which bus has available seats to hospital?" or "Is crowd heavy near Central Park?"). This calls your AI backend (replace `/ai` below) — fallback local responder used in demo.</div>
+        <textarea id="aiQuery" placeholder="Ask the assistant..." style="width:100%;height:64px;background:rgba(255,255,255,0.02);color:var(--win);margin-top:6px;border-radius:8px;padding:8px"></textarea>
+        <div style="display:flex;gap:8px;margin-top:6px"><button id="aiAsk" class="small">Ask</button> <button id="aiClear" class="small ghost">Clear</button></div>
+        <div id="aiResponse" style="margin-top:8px;font-size:13px;color:var(--muted)"></div>
+      </div>
+
+      <footer class="muted">Demo: replace placeholders (WS URL, AI endpoint). For production: secure endpoints (wss://), auth (JWT), server-side aggregation for crowd data.</footer>
+    </aside>
+
+    <!-- MAP -->
+    <main class="map-wrap panel" style="padding:0">
+      <div id="map" role="application" aria-label="Transport map"></div>
+    </main>
+  </div>
+
+  <!-- libraries -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet.heat/dist/leaflet-heat.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+
+  <script>
+  /**************************************************************************
+   * Live Transport Dashboard (single-file demo)
+   *
+   * Integration points (replace these placeholders in production):
+   *  - Vehicles WebSocket: wss://your-host/ws/vehicles
+   *    messages: {type:'vehicle', id, lat, lng, occupancy, capacity, speed_kmph, routeId, timestamp}
+   *
+   *  - Crowd aggregation endpoint / WS messages: {type:'crowd', points:[{lat,lng,count}, ...]}
+   *
+   *  - AI Assistant backend: POST /ai with {query, context} -> returns {answer}
+   *
+   *  - Routing: uses public OSRM demo server for route/static demo (replace with your own OSRM/Mapbox key for production).
+   *
+   * This file includes a demo local simulator that runs automatically if no WS is connected.
+   ***************************************************************************/
+
+  // --------- Globals & state ---------
+  const DEFAULT_CENTER = [12.2958, 76.6394]; // Mysore demo
+  const map = L.map('map', {zoomControl: true}).setView(DEFAULT_CENTER, 13);
+
+  // tile layer
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(map);
+
+  // map layers
+  const vehiclesLayer = L.layerGroup().addTo(map);
+  const poiLayer = L.layerGroup().addTo(map);
+  const heatLayerGroup = L.layerGroup().addTo(map);
+  let heatLayer = null;
+
+  // app state
+  const state = {
+    ws: null,
+    vehicles: {},           // id -> {id,lat,lng,occupancy,capacity,speed_kmph,timestamp}
+    markers: {},            // id -> Leaflet marker
+    crowdPoints: [],        // [{lat,lng,count}]
+    selectedVehicleId: null,
+    selectedBounds: null,
+    followVehicle: false,
+    localSimInterval: null,
+    poi: { police: [], hospitals: [] }
+  };
+
+  // Utility functions
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const R = 6371; // km
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+          Math.cos(lat1 * Math.PI/180) * Math.cos(lat2 * Math.PI/180) *
+          Math.sin(dLon/2) * Math.sin(dLon/2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  }
+
+  // ---------- POIs (traffic police & hospitals) ----------
+  function initPOIs() {
+    // demo POIs near center (replace with real data)
+    const center = DEFAULT_CENTER;
+    const police = [
+      [center[0] + 0.008, center[1] + 0.003],
+      [center[0] - 0.007, center[1] - 0.004]
+    ];
+    const hospitals = [
+      [center[0] + 0.012, center[1] + 0.006]
+    ];
+    state.poi.police = police; state.poi.hospitals = hospitals;
+    police.forEach((p,i)=> {
+      L.marker(p, {title: 'Traffic Police ' + (i+1)}).addTo(poiLayer).bindPopup('Traffic Police unit #' + (i+1));
+    });
+    hospitals.forEach((h,i)=> {
+      L.marker(h, {title: 'Hospital ' + (i+1)}).addTo(poiLayer).bindPopup('Hospital #' + (i+1));
+    });
+  }
+  initPOIs();
+
+  // ---------- Map draw control for area selection ----------
+  const drawnItems = new L.FeatureGroup().addTo(map);
+  const drawControl = new L.Control.Draw({
+    draw: { polyline:false, polygon:false, circle:false, marker:false, circlemarker:false, rectangle:true },
+    edit: { featureGroup: drawnItems, edit: false, remove: true }
+  });
+  map.addControl(drawControl);
+
+  map.on(L.Draw.Event.CREATED, function(e) {
+    drawnItems.clearLayers(); drawnItems.addLayer(e.layer);
+    state.selectedBounds = e.layer.getBounds();
+    computeSelectedAreaStats();
+  });
+  map.on('draw:deleted', function() {
+    state.selectedBounds = null;
+    document.getElementById('crowdAvg').innerText = '—';
+    document.getElementById('crowdSum').innerText = '—';
+  });
+
+  // ---------- VEHICLES: marker creation/updating ----------
+  function upsertVehicle(v) {
+    // v = {id, lat, lng, occupancy, capacity, speed_kmph, routeId, timestamp}
+    state.vehicles[v.id] = {...v};
+    // create or update marker
+    const prevMarker = state.markers[v.id];
+    const popupHtml = `
+      <b>${v.id}</b><br/>
+      Occupancy: ${v.occupancy ?? '—'} / ${v.capacity ?? '—'}<br/>
+      Available seats: ${v.capacity !== undefined && v.occupancy !== undefined ? (v.capacity - v.occupancy) : '—'}<br/>
+      Speed: ${v.speed_kmph ?? '—'} km/h<br/>
+      <div style="margin-top:6px">
+        <button onclick="calculateEtaForVehicle('${v.id}')">Calculate ETA to target</button>
+      </div>
+    `;
+    if(prevMarker) {
+      prevMarker.setLatLng([v.lat, v.lng]);
+      prevMarker.setPopupContent(popupHtml);
+    } else {
+      const marker = L.circleMarker([v.lat, v.lng], {radius:7, fillColor:'#ffb020', color:'#fff', weight:1});
+      marker.bindPopup(popupHtml);
+      marker.on('click', ()=> {
+        // set selected vehicle
+        state.selectedVehicleId = v.id;
+        updateSelectedUI();
+      });
+      marker.addTo(vehiclesLayer);
+      state.markers[v.id] = marker;
+      // add to select list
+      addTransportOption(v.id);
+    }
+    updateSelectedUI();
+  }
+
+  function addTransportOption(id) {
+    const sel = document.getElementById('transportSelect');
+    // add option if not exists
+    for(let i=0;i<sel.options.length;i++) if(sel.options[i].value === id) return;
+    const opt = document.createElement('option'); opt.value = id; opt.innerText = id;
+    sel.appendChild(opt);
+  }
+
+  function updateSelectedUI() {
+    const id = state.selectedVehicleId;
+    if(!id) {
+      document.getElementById('selId').innerText = '—';
+      document.getElementById('selOcc').innerText = '—';
+      document.getElementById('selAvail').innerText = '—';
+      document.getElementById('selSpeed').innerText = '—';
+      document.getElementById('selEta').innerText = '—';
+      return;
+    }
+    const v = state.vehicles[id];
+    document.getElementById('selId').innerText = id;
+    document.getElementById('selOcc').innerText = `${v.occupancy ?? '—'} / ${v.capacity ?? '—'}`;
+    document.getElementById('selAvail').innerText = v.capacity !== undefined && v.occupancy !== undefined ? Math.max(0,v.capacity - v.occupancy) : '—';
+    document.getElementById('selSpeed').innerText = v.speed_kmph ?? '—';
+  }
+
+  // calculate ETA to a target: if selected area exists, use its center; else use last clicked point; fallback to map center
+  async function calculateEtaForVehicle(vehicleId) {
+    const v = state.vehicles[vehicleId];
+    if(!v) return alert('Vehicle not found');
+    let targetLatLng = null;
+    if(state.selectedBounds) {
+      const center = state.selectedBounds.getCenter();
+      targetLatLng = [center.lat, center.lng];
+    } else if(window.lastClickedPoint) {
+      targetLatLng = [window.lastClickedPoint.lat, window.lastClickedPoint.lng];
+    } else {
+      const c = map.getCenter();
+      targetLatLng = [c.lat, c.lng];
+    }
+    document.getElementById('selEta').innerText = 'calculating...';
+
+    // primary: if speed available, estimate using straight-line distance/speed
+    if(v.speed_kmph && v.speed_kmph > 2) {
+      const dist = haversineKm(v.lat, v.lng, targetLatLng[0], targetLatLng[1]);
+      const mins = Math.round((dist / v.speed_kmph) * 60);
+      document.getElementById('selEta').innerText = `${mins} min (~${dist.toFixed(2)} km at ${v.speed_kmph} km/h)`;
+      return;
+    }
+
+    // fallback: call OSRM route for realistic ETA (public demo server; consider your own in prod)
+    try {
+      const from = `${v.lng},${v.lat}`;
+      const to = `${targetLatLng[1]},${targetLatLng[0]}`;
+      const url = `https://router.project-osrm.org/route/v1/driving/${from};${to}?overview=false&annotations=duration,distance`;
+      const r = await fetch(url);
+      const j = await r.json();
+      if(j.routes && j.routes.length) {
+        const seconds = j.routes[0].duration;
+        const mins = Math.round(seconds / 60);
+        const km = (j.routes[0].distance / 1000).toFixed(2);
+        document.getElementById('selEta').innerText = `${mins} min (~${km} km by road)`;
+      } else {
+        document.getElementById('selEta').innerText = 'route unavailable';
+      }
+    } catch(err) {
+      console.error(err);
+      document.getElementById('selEta').innerText = 'error';
+    }
+  }
+
+  // allow selecting vehicle from drop-down
+  document.getElementById('transportSelect').addEventListener('change', (e)=> {
+    const id = e.target.value;
+    if(!id) return;
+    state.selectedVehicleId = id;
+    updateSelectedUI();
+    // zoom to vehicle
+    const v = state.vehicles[id];
+    if(v) { map.setView([v.lat, v.lng], 15); }
+  });
+
+  // track clicks on map (user can set a custom target)
+  map.on('click', function(e) {
+    window.lastClickedPoint = e.latlng;
+    // show small marker (temporary)
+    if(window._targetMarker) map.removeLayer(window._targetMarker);
+    window._targetMarker = L.circleMarker(e.latlng, {radius:6, color:'#fff', fillColor:'#06b6d4', fillOpacity:1}).addTo(map).bindPopup('Target location').openPopup();
+    document.getElementById('target-coord').innerText = `${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)}`;
+  });
+
+  // center on user
+  document.getElementById('centerMe').addEventListener('click', ()=> {
+    if(navigator.geolocation) navigator.geolocation.getCurrentPosition(p => map.setView([p.coords.latitude, p.coords.longitude], 14), err => alert('Location denied'));
+    else alert('Geolocation not supported');
+  });
+
+  // follow toggle
+  document.getElementById('followSelected').addEventListener('click', (e)=> {
+    state.followVehicle = !state.followVehicle;
+    e.target.classList.toggle('ghost');
+  });
+
+  // ---------- Crowd heatmap ----------
+  function setCrowdPoints(points) {
+    // points: [{lat,lng,count}]
+    state.crowdPoints = points;
+    if(heatLayer) map.removeLayer(heatLayer);
+    const heatData = points.map(p => [p.lat, p.lng, Math.min(1, p.count / 60)]);
+    heatLayer = L.heatLayer(heatData, {radius: 25, blur: 18, maxZoom: 17});
+    heatLayer.addTo(heatLayerGroup);
+    computeSelectedAreaStats();
+  }
+
+  function computeSelectedAreaStats() {
+    if(!state.selectedBounds) return;
+    let sum = 0, bins = 0;
+    state.crowdPoints.forEach(p => {
+      if(state.selectedBounds.contains([p.lat, p.lng])) { sum += p.count; bins++; }
+    });
+    const avg = bins ? (sum / bins) : 0;
+    document.getElementById('crowdAvg').innerText = avg.toFixed(1);
+    document.getElementById('crowdSum').innerText = sum.toFixed(0);
+  }
+
+  // ---------- Ambulance dispatch & 1km-ahead alerts ----------
+  async function dispatchAmbulance(lat, lng) {
+    // create an ambulance marker and compute route to nearest hospital
+    const start = [lat + 0.0005, lng + 0.0005]; // slightly offset
+    const nearestHospital = state.poi.hospitals[0];
+    if(!nearestHospital) return alert('No hospital POI available');
+
+    // remove previous ambulance visuals
+    if(window._ambulanceMarker) map.removeLayer(window._ambulanceMarker);
+    if(window._ambulanceLine) map.removeLayer(window._ambulanceLine);
+
+    // route via OSRM
+    try {
+      const from = `${start[1]},${start[0]}`;
+      const to = `${nearestHospital[1]},${nearestHospital[0]}`;
+      const url = `https://router.project-osrm.org/route/v1/driving/${from};${to}?overview=full&geometries=geojson`;
+      const r = await fetch(url);
+      const j = await r.json();
+      if(j.code === 'Ok' && j.routes && j.routes.length) {
+        const coords = j.routes[0].geometry.coordinates; // [lng,lat] pairs
+        const latlngs = coords.map(c => [c[1], c[0]]);
+
+        // draw route line
+        window._ambulanceLine = L.polyline(latlngs, {color:'#ff3b3b', weight:4, opacity:0.9}).addTo(map);
+
+        // place ambulance marker at start and animate along route (simple step)
+        let i = 0;
+        window._ambulanceMarker = L.circleMarker(latlngs[0], {radius:9, fillColor:'#ff3b3b', color:'#fff', weight:1}).addTo(map).bindPopup('Ambulance');
+        const stepMs = 300;
+        const animate = () => {
+          if(i >= latlngs.length - 1) {
+            window._ambulanceMarker.bindPopup('Ambulance arrived').openPopup();
+            return;
+          }
+          i++;
+          window._ambulanceMarker.setLatLng(latlngs[i]);
+          // every step check 1km ahead points and notify (visual circle)
+          if(i % Math.max(1, Math.floor(latlngs.length / 8)) === 0) {
+            alertPeopleOneKmAhead(latlngs, i);
+          }
+          setTimeout(animate, stepMs);
+        };
+        animate();
+      } else {
+        alert('Routing failed');
+      }
+    } catch(err) {
+      console.error(err);
+      alert('Routing error: ' + err.message);
+    }
+  }
+
+  function alertPeopleOneKmAhead(routeLatLngs, currentIndex) {
+    // find point ~1km ahead of currentIndex along route
+    const RADIUS_KM = 1.0;
+    let cum = 0;
+    const start = routeLatLngs[currentIndex];
+    // move forward until distance >= 1km or end
+    for(let j=currentIndex+1; j<routeLatLngs.length; j++){
+      const d = haversineKm(start[0], start[1], routeLatLngs[j][0], routeLatLngs[j][1]);
+      if(d >= RADIUS_KM || j === routeLatLngs.length - 1) {
+        // show visual circle
+        const circle = L.circle(routeLatLngs[j], {radius: 1000, color:'#ff3b3b', opacity:0.12, fillOpacity:0.02}).addTo(map);
+        setTimeout(()=> map.removeLayer(circle), 60_000); // remove after 1 minute
+        // simulate notifying vehicles/users by console + popup to nearest police
+        console.log('Alert: people/vehicles ~1km ahead at', routeLatLngs[j]);
+        notifyNearestPolice(routeLatLngs[j]);
+        break;
+      }
+    }
+  }
+
+  function notifyNearestPolice(latlng) {
+    let best = null; let bd = Infinity;
+    state.poi.police.forEach(p => {
+      const d = haversineKm(latlng[0], latlng[1], p[0], p[1]);
+      if(d < bd) { bd = d; best = p; }
+    });
+    if(best) {
+      L.marker(best).addTo(poiLayer).bindPopup('Police notified to clear route').openPopup();
+      console.log('Police notified at', best);
+    }
+  }
+
+  // allow right-click dispatch
+  map.on('contextmenu', function(e) {
+    if(confirm('Dispatch ambulance at this location? (Right-click)')) {
+      dispatchAmbulance(e.latlng.lat, e.latlng.lng);
+    }
+  });
+
+  // ---------- WebSocket integration ----------
+  // expected WS payloads:
+  // Vehicle: {type:'vehicle', id, lat, lng, occupancy, capacity, speed_kmph, routeId, timestamp}
+  // Crowd: {type:'crowd', points:[{lat,lng,count}, ...]}
+  const connectBtn = document.getElementById('connectBtn');
+  const disconnectBtn = document.getElementById('disconnectBtn');
+  connectBtn.addEventListener('click', () => {
+    const url = document.getElementById('wsUrl').value.trim();
+    if(!url) return alert('Enter WS URL');
+    connectWebSocket(url);
+  });
+  disconnectBtn.addEventListener('click', disconnectWebSocket);
+
+  function connectWebSocket(url) {
+    if(state.ws) state.ws.close();
+    try {
+      state.ws = new WebSocket(url);
+    } catch(err) { return alert('WS connection error: '+err.message); }
+    state.ws.onopen = ()=> { console.log('WS connected'); stopLocalSimulator(); };
+    state.ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if(msg.type === 'vehicle') upsertVehicle(msg);
+        else if(msg.type === 'crowd') setCrowdPoints(msg.points || []);
+      } catch(err) { console.error('Invalid WS msg', err); }
+    };
+    state.ws.onerror = (e) => { console.error('WS error', e); };
+    state.ws.onclose = () => { console.log('WS closed'); state.ws = null; startLocalSimulator(); };
+  }
+
+  function disconnectWebSocket() {
+    if(state.ws) { state.ws.close(); state.ws = null; }
+  }
+
+  // ---------- Local Demo Simulator (auto-start if no WS) ----------
+  function startLocalSimulator() {
+    if(state.localSimInterval) return;
+    console.log('Starting local simulator (demo mode)');
+    // create demo vehicles
+    const demoVehicles = createDemoVehicles(14);
+    demoVehicles.forEach(v => upsertVehicle(v));
+    setCrowdPoints(createDemoCrowd(120));
+    state.localSimInterval = setInterval(()=> {
+      // move vehicles along route and update occupancy
+      demoVehicles.forEach(v => {
+        v.idx = (v.idx + 1) % v.route.length;
+        v.lat = v.route[v.idx][0];
+        v.lng = v.route[v.idx][1];
+        v.occupancy = Math.max(0, Math.min(v.capacity, v.occupancy + Math.floor((Math.random()-0.45)*4)));
+        v.speed_kmph = 15 + Math.floor(Math.random()*30);
+        upsertVehicle({...v, type:'vehicle', timestamp: Date.now()});
+      });
+      setCrowdPoints(createDemoCrowd(120));
+      // follow vehicle if toggled
+      if(state.followVehicle && state.selectedVehicleId && state.vehicles[state.selectedVehicleId]) {
+        const v = state.vehicles[state.selectedVehicleId];
+        map.panTo([v.lat, v.lng]);
+      }
+    }, 900);
+  }
+
+  function stopLocalSimulator() {
+    if(state.localSimInterval) { clearInterval(state.localSimInterval); state.localSimInterval = null; }
+  }
+
+  function createDemoVehicles(n) {
+    const center = DEFAULT_CENTER;
+    const arr = [];
+    for(let i=0;i<n;i++){
+      const angle = (i/n)*Math.PI*2;
+      const radius = 0.01 + Math.random()*0.02;
+      const route = [];
+      for(let p=0;p<28;p++){
+        const a = angle + p*(Math.PI*2/28);
+        route.push([center[0] + Math.sin(a)*radius + (Math.random()-0.5)*0.001, center[1] + Math.cos(a)*radius + (Math.random()-0.5)*0.001]);
+      }
+      arr.push({id:'BUS-'+(300+i), route, idx: Math.floor(Math.random()*route.length), lat: route[0][0], lng: route[0][1], occupancy: Math.floor(Math.random()*30)+5, capacity: 40 + Math.floor(Math.random()*10), speed_kmph: 20 + Math.floor(Math.random()*20)});
+    }
+    return arr;
+  }
+
+  function createDemoCrowd(n) {
+    const pts = [];
+    for(let i=0;i<n;i++){
+      pts.push({lat: DEFAULT_CENTER[0] + (Math.random()-0.5)*0.06, lng: DEFAULT_CENTER[1] + (Math.random()-0.5)*0.06, count: Math.floor(Math.random()*50)});
+    }
+    return pts;
+  }
+
+  // auto start simulator if no WS is connected after short delay
+  setTimeout(()=> { if(!state.ws) startLocalSimulator(); }, 600);
+
+  // ---------- search (Nominatim) ----------
+  document.getElementById('searchBtn').addEventListener('click', async ()=> {
+    const q = document.getElementById('locationSearch').value.trim();
+    if(!q) return alert('Enter a search term');
+    try {
+      // Nominatim public search. Rate-limit / cache in production, or use your own geocoding.
+      const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=5`;
+      const r = await fetch(url, {headers:{'Accept':'application/json'}});
+      const j = await r.json();
+      if(j && j.length) {
+        const place = j[0];
+        map.setView([parseFloat(place.lat), parseFloat(place.lon)], 15);
+        if(window._searchMarker) map.removeLayer(window._searchMarker);
+        window._searchMarker = L.marker([parseFloat(place.lat), parseFloat(place.lon)]).addTo(map).bindPopup(place.display_name).openPopup();
+      } else {
+        alert('No results found');
+      }
+    } catch(err){ console.error(err); alert('Search error'); }
+  });
+
+  // ---------- AI Assistant (frontend) ----------
+  document.getElementById('aiAsk').addEventListener('click', async ()=> {
+    const query = document.getElementById('aiQuery').value.trim();
+    if(!query) return alert('Type a question for the assistant');
+
+    document.getElementById('aiResponse').innerText = 'Thinking...';
+
+    // Try calling your backend AI endpoint (replace '/ai' with real URL). Server should authenticate the request.
+    // If not configured, use fallback local responder to give helpful hints.
+    const aiEndpoint = '/ai'; // <<-- replace with your AI backend
+    try {
+      const resp = await fetch(aiEndpoint, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          query,
+          context: {
+            vehicles: Object.values(state.vehicles).slice(0,40),
+            crowdSummary: {avg: document.getElementById('crowdAvg').innerText, sum: document.getElementById('crowdSum').innerText}
+          }
+        })
+      });
+      if(resp.ok) {
+        const data = await resp.json();
+        document.getElementById('aiResponse').innerText = data.answer || JSON.stringify(data);
+        return;
+      }
+      // if AI backend returns error, fallback:
+    } catch(err) {
+      console.warn('AI endpoint not available, using fallback responder', err);
+    }
+
+    // Fallback local "AI" heuristics — helpful suggestions
+    const qLower = query.toLowerCase();
+    let answer = "I couldn't reach the AI backend. Here are some suggestions based on local data:\n\n";
+    if(qLower.includes('available') || qLower.includes('seats')) {
+      // find vehicle(s) with most seats
+      const vlist = Object.values(state.vehicles).filter(v=>v.capacity!==undefined && v.occupancy!==undefined);
+      vlist.sort((a,b)=>(b.capacity - b.occupancy) - (a.capacity - a.occupancy));
+      if(vlist.length){
+        const best = vlist[0];
+        answer += `Best available seats: ${best.id} — ${best.capacity - best.occupancy} seats available (approx).\n`;
+      } else answer += 'No vehicle occupancy data available.\n';
+    }
+    if(qLower.includes('crowd') || qLower.includes('busy') || qLower.includes('hotspot')) {
+      answer += `Current selected area average: ${document.getElementById('crowdAvg').innerText}, total: ${document.getElementById('crowdSum').innerText}. Use the rectangle tool to select an area for more precise numbers.\n`;
+    }
+    if(qLower.includes('eta') || qLower.includes('reach')) {
+      answer += 'Click a vehicle marker or choose from the dropdown, then click "Calculate ETA to target" in the vehicle popup. The ETA uses vehicle-reported speed when available, otherwise falls back to OSRM routing.\n';
+    }
+    document.getElementById('aiResponse').innerText = answer;
+  });
+
+  document.getElementById('aiClear').addEventListener('click', ()=> {
+    document.getElementById('aiQuery').value = '';
+    document.getElementById('aiResponse').innerText = '';
+  });
+
+  // ---------- misc UI helpers ----------
+  function startLocalSimulator() { startLocalSimulator; } // placeholder to avoid linter warnings
+
+  // Expose functions used by popup inline onclick
+  window.calculateEtaForVehicle = calculateEtaForVehicle;
+  window.dispatchAmbulance = dispatchAmbulance;
+
+  // start local sim if needed
+  // (already scheduled above in connectWebSocket onclose fallback)
+  // but ensure it starts if no WS is connected
+  setTimeout(()=> { if(!state.ws && !state.localSimInterval) startLocalSimulator(); }, 500);
+
+  // Helper: startLocalSimulator function (defined again to ensure hoisting)
+  function startLocalSimulator() {
+    if(state.localSimInterval) return;
+    const demoVehicles = createDemoVehicles(14);
+    demoVehicles.forEach(v=> upsertVehicle({...v, type:'vehicle', timestamp:Date.now()}));
+    setCrowdPoints(createDemoCrowd(140));
+    state.localSimInterval = setInterval(()=> {
+      demoVehicles.forEach(v=>{
+        v.idx = (v.idx + 1) % v.route.length;
+        v.lat = v.route[v.idx][0]; v.lng = v.route[v.idx][1];
+        v.occupancy = Math.max(0, Math.min(v.capacity, v.occupancy + Math.floor((Math.random()-0.5)*5)));
+        v.speed_kmph = 12 + Math.floor(Math.random()*35);
+        upsertVehicle({...v, type:'vehicle', timestamp: Date.now()});
+      });
+      setCrowdPoints(createDemoCrowd(140));
+      if(state.followVehicle && state.selectedVehicleId && state.vehicles[state.selectedVehicleId]) {
+        const sv = state.vehicles[state.selectedVehicleId];
+        map.panTo([sv.lat, sv.lng]);
+      }
+    }, 900);
+  }
+  function stopLocalSimulator() { if(state.localSimInterval) clearInterval(state.localSimInterval); state.localSimInterval = null; }
+
+  function createDemoVehicles(n) {
+    const center = DEFAULT_CENTER;
+    const arr = [];
+    for(let i=0;i<n;i++){
+      const angle = (i/n)*Math.PI*2;
+      const radius = 0.01 + Math.random()*0.02;
+      const route = [];
+      for(let p=0;p<32;p++){
+        const a = angle + p*(Math.PI*2/32);
+        route.push([center[0] + Math.sin(a)*radius + (Math.random()-0.5)*0.001, center[1] + Math.cos(a)*radius + (Math.random()-0.5)*0.001]);
+      }
+      arr.push({id:'BUS-'+(1000+i), route, idx: Math.floor(Math.random()*route.length), lat: route[0][0], lng: route[0][1], occupancy: Math.floor(Math.random()*30)+5, capacity: 40 + Math.floor(Math.random()*10), speed_kmph: 18 + Math.floor(Math.random()*20)});
+    }
+    return arr;
+  }
+  function createDemoCrowd(n) {
+    const pts = [];
+    for(let i=0;i<n;i++) pts.push({lat: DEFAULT_CENTER[0] + (Math.random()-0.5)*0.06, lng: DEFAULT_CENTER[1] + (Math.random()-0.5)*0.06, count: Math.floor(Math.random()*60)});
+    return pts;
+  }
+
+  // Expose a few debug helpers for developer convenience
+  window._state = state;
+  window._setCrowd = setCrowdPoints;
+  window._upsertVehicle = upsertVehicle;
+
+  // small safety: request notifications permission for ambulance alerts
+  if('Notification' in window) Notification.requestPermission().then(()=>{});
+
+  </script>
+</body>
+</html>
